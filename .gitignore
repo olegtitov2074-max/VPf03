@@ -12,3 +12,6 @@ results/result_before.json
 results/result_after.json
 results/tests/
 results/interactive/
+
+# Accidental nested project folders
+VPf03/
