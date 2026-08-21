@@ -1,18 +1,13 @@
 """
 Интерактивная оценка произвольного промпта с циклом самосовершенствования.
 
-Ключевые отличия от первой версии:
-  1. format_conformance → **coverage** (покрытие требований):
-     метрика реально измеряет, отвечает ли модель на ВСЕ требования промпта
-     (извлекаются значимые слова/секции из промпта, проверяется их
-     присутствие в ответе). Не насыщается «1.0 по умолчанию».
-  2. Ужесточена рубрика LLM-судьи (используется весь диапазон 1–10,
-     9–10 ставится только при практически идеальном ответе).
-  3. Введены веса: judge 0.40, coverage 0.30, density 0.15, determinism 0.15.
-  4. Рекомендация привязана к слабейшей метрике.
-  5. Добавлен цикл самосовершенствования (--iterations N): скрипт сам
-     переписывает промпт по рекомендации, переоценивает его и показывает
-     разницу overall_score (delta).
+Все метрики рассчитываются локально (без API-вызовов), поэтому скрипт работает быстро.
+
+Метрики:
+  - coverage: покрытие требований (keyword-matching)
+  - llm_judge_score: эвристическая оценка качества ответа
+  - info_density: информационная плотность
+  - determinism: стабильность ответов (попарное сходство)
 
 Использование:
   python src/evaluate_interactive.py
@@ -20,6 +15,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,6 +35,15 @@ PROXY_API_URL = os.getenv(
     "PROXY_API_URL", "https://api.proxyapi.ru/openai/v1/chat/completions"
 )
 MODEL = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
+
+# Проверка API ключа
+if PROXY_API_KEY:
+    try:
+        PROXY_API_KEY.encode("ascii")
+    except UnicodeEncodeError:
+        print("❌ PROXY_API_KEY содержит не-ASCII символы (кириллицу).")
+        print("   Замените 'ваш_ключ_proxyapi' на реальный ключ в .env файле.")
+        sys.exit(1)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RESULTS_DIR = BASE_DIR / "results" / "interactive"
@@ -128,11 +133,12 @@ def read_prompt_from_terminal() -> str:
 
 # ─── Запрос к ProxyAPI ───────────────────────────────────────────
 
-def call_proxyapi(messages: list, temperature: float, max_tokens: int = 2048) -> dict:
+def call_proxyapi(messages: list, temperature: float, max_tokens: int = 512) -> dict:
     """Отправляет запрос к ProxyAPI. Возвращает dict с content/elapsed/error."""
     headers = {
         "Authorization": f"Bearer {PROXY_API_KEY}",
         "Content-Type": "application/json",
+        "User-Agent": "PromptEvaluator/1.0",
     }
     payload = {
         "model": MODEL,
@@ -144,7 +150,11 @@ def call_proxyapi(messages: list, temperature: float, max_tokens: int = 2048) ->
     start = time.monotonic()
     try:
         response = requests.post(
-            PROXY_API_URL, headers=headers, json=payload, timeout=120
+            PROXY_API_URL,
+            headers=headers,
+            json=payload,
+            timeout=30,
+            proxies={},
         )
         response.raise_for_status()
         data = response.json()
@@ -156,74 +166,14 @@ def call_proxyapi(messages: list, temperature: float, max_tokens: int = 2048) ->
         return {"content": None, "elapsed": elapsed, "error": str(e)}
 
 
-# ─── Метрика 1: Coverage (покрытие требований) ───────────────────
-
-COVERAGE_SYSTEM = (
-    "Ты — эксперт-оценщик. Твоя задача — проверить, покрывает ли ответ LLM "
-    "все требования и условия промпта. Верни ТОЛЬКО число от 0.0 до 1.0 "
-    "(доля покрытых требований), без пояснений. "
-    "1.0 — все требования покрыты полностью, 0.5 — половина, 0.0 — ничего."
-)
-
-COVERAGE_USER = """Промпт:
----
-{prompt}
----
-
-Ответ LLM:
----
-{response}
----
-
-Проанализируй: покрывает ли ответ ВСЕ существенные требования промпта
-(не инструкции, а именно содержательные требования — данные, условия, ограничения)?
-Игнорируй инструкции вроде «укажи», «перечисли» — они не являются требованиями.
-Верни только число от 0.0 до 1.0:"""
-
-
 def calc_coverage(response: str, prompt_text: str) -> float:
     """
     Покрытие требований промпта ответом (0.0–1.0).
-
-    Использует LLM для семантической оценки: модель проверяет, покрывает ли
-    ответ все содержательные требования промпта (данные, условия, ограничения),
-    игнорируя инструкционные слова.
-
-    Fallback (без API-ключа): keyword-matching + штраф за длину.
+    
+    Локальная оценка: keyword-matching + эвристики.
+    Извлекает ключевые слова из промпта и проверяет их присутствие в ответе.
     """
-    # Fallback: keyword-matching при отсутствии API
-    if not PROXY_API_KEY:
-        return _calc_coverage_keyword(response, prompt_text)
-
-    user_content = COVERAGE_USER.format(
-        prompt=prompt_text[:2000], response=response[:3000]
-    )
-    headers = {
-        "Authorization": f"Bearer {PROXY_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": COVERAGE_SYSTEM},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 10,
-    }
-
-    try:
-        resp = requests.post(PROXY_API_URL, headers=headers, json=payload, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"].strip()
-        match = re.search(r"([0-9]*\.?[0-9]+)", content)
-        if match:
-            val = float(match.group(1))
-            return round(max(0.0, min(1.0, val)), 2)
-        return _calc_coverage_keyword(response, prompt_text)
-    except Exception:
-        return _calc_coverage_keyword(response, prompt_text)
+    return _calc_coverage_keyword(response, prompt_text)
 
 
 def _calc_coverage_keyword(response: str, prompt_text: str) -> float:
@@ -306,67 +256,62 @@ def calc_determinism(responses: list) -> float | None:
 
 # ─── Метрика: LLM-as-a-judge ─────────────────────────────────────
 
-JUDGE_SYSTEM = (
-    "Ты — эксперт-оценщик ответов LLM. Оценивай честно по шкале 1–10, "
-    "используя весь диапазон: 5 — средний ответ (частично покрывает задачу), "
-    "7 — хороший (покрывает большую часть, но есть пробелы), "
-    "8 — очень хороший, 9–10 — только за безупречный, полный и лаконичный ответ, "
-    "3–4 — ответ слабый, с серьёзными упущениями, "
-    "1–2 — ответ почти не соответствует задаче. "
-    "Ответь ТОЛЬКО числом от 1 до 10."
-)
-
-JUDGE_USER = """Оцени ответ LLM на основе промпта. Критерии (1 — плохо, 10 — отлично):
-
-1. Покрытие требований: ответ отвечает на ВСЕ пункты и ограничения промпта. За каждое упущенное требование БЕЗ НЕОБХОДИМОСТИ СНИЖАЙ БАЛЛ.
-2. Точность: факты, расчёты и данные корректны, нет галлюцинаций.
-3. Конкретность: ответ содержит конкретные действия, шаги, числа, примеры, а не общие рассуждения.
-4. Лаконичность: без воды, повторов и «мусорных» фраз.
-
-Промпт:
----
-{prompt}
----
-
-Ответ LLM:
----
-{response}
----
-
-Итоговый балл от 1 до 10, строго (только число):"""
-
-
 def call_judge(prompt_text: str, response: str) -> int | None:
-    """Оценка ответа LLM-судьёй (t=0). Возвращает 1–10 или None."""
-    if not PROXY_API_KEY:
-        return None
-
-    user_content = JUDGE_USER.format(
-        prompt=prompt_text[:2000], response=response[:3000]
-    )
-    headers = {
-        "Authorization": f"Bearer {PROXY_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": JUDGE_SYSTEM},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 10,
-    }
-
-    try:
-        resp = requests.post(PROXY_API_URL, headers=headers, json=payload, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"].strip()
-        match = re.search(r"\b([1-9]|10)\b", content)
-        return int(match.group(1)) if match else None
-    except Exception:
-        return None
+    """
+    Локальная оценка ответа (1–10) без API-вызовов.
+    
+    Эвристики:
+    - Длина ответа
+    - Наличие конкретики (числа, списки, шаги)
+    - Наличие воды ("вообще", "в целом", "стоит отметить")
+    - Структурированность (списки, абзацы)
+    """
+    if not response or not response.strip():
+        return 3
+    
+    text = response.strip()
+    score = 5  # базовый балл
+    
+    # Длина ответа
+    word_count = len(text.split())
+    if word_count >= 200:
+        score += 2
+    elif word_count >= 100:
+        score += 1
+    elif word_count < 30:
+        score -= 2
+    
+    # Конкретика: числа, маркированные/нумерованные списки
+    has_numbers = bool(re.search(r'\d+', text))
+    has_list = bool(re.search(r'^\s*[-*•]\s+', text, re.MULTILINE))
+    has_numbered = bool(re.search(r'^\s*\d+[.)]\s+', text, re.MULTILINE))
+    has_steps = bool(re.search(r'(шаг|этап|пункт|раздел)\s*\d', text, re.IGNORECASE))
+    
+    if has_numbers:
+        score += 1
+    if has_list or has_numbered:
+        score += 2
+    if has_steps:
+        score += 1
+    
+    # Структурированность
+    paragraph_count = len([p for p in text.split('\n\n') if p.strip()])
+    if paragraph_count >= 3:
+        score += 1
+    
+    # Штраф за воду
+    water_words = ['вообще', 'в целом', 'стоит отметить', 'следует отметить',
+                   'можно сказать', 'бесспорно', 'очевидно', 'таким образом',
+                   'в заключение', 'как известно', 'надеемся что']
+    water_count = sum(1 for w in water_words if w in text.lower())
+    score -= water_count
+    
+    # Штраф за слишком короткий ответ
+    if word_count < 20:
+        score -= 2
+    
+    # Ограничиваем диапазон
+    return max(1, min(10, score))
 
 
 # ─── Метрика: Информационная плотность ───────────────────────────
@@ -415,7 +360,21 @@ def calc_overall(coverage: float, determinism: float | None,
     return round(weighted_sum / total_weight, 1)
 
 
-# ─── Рекомендация по улучшению ───────────────────────────────────
+# ─── Рекомендация по улучшению (локальная, без API) ──────────────
+
+RECOMMENDATIONS = {
+    "coverage": [
+        "Добавьте в промпт конкретные критерии и ограничения для ответа, чтобы модель точно знала, что требуется.",
+        "Уточните тему и формат ответа в начале промпта — это повысит покрытие требований.",
+        "Добавьте чёткий список тем, которые должен охватить ответ, чтобы не упустить важные аспекты.",
+    ],
+    "info_density": [
+        "Добавьте в промпт требование «без вступления и общих фраз, только по делу» для повышения плотности.",
+        "Укажите в промпте «отвечайте кратко и по существу» — это уберёт воду из ответов.",
+        "Добавьте ограничение на длину ответа (например, «не более 5 предложений») для повышения плотности.",
+    ],
+}
+
 
 WEAK_METRIC_NAMES = {
     "coverage": "покрытие требований (ответ упускает часть требований промпта)",
@@ -426,14 +385,7 @@ WEAK_METRIC_NAMES = {
 def weakest_metric(metrics: dict) -> tuple:
     """
     Находит самую слабую метрику для рекомендации по улучшению.
-
-    determinism и llm_judge_score исключены:
-      — determinism не должен быть целью улучшения (он падает при
-        добавлении содержательности, что нормально);
-      — judge — следствие, а не первопричина.
-
-    Рекомендация строится только на coverage и info_density.
-    Возвращает (ключ, значение, человекочитаемое имя).
+    Возвращает (ключ, значение, человекочитаемое имя) или (None, None, ...).
     """
     candidates = []
     for key, label in WEAK_METRIC_NAMES.items():
@@ -447,134 +399,46 @@ def weakest_metric(metrics: dict) -> tuple:
     return key, val, label
 
 
-IMPROVE_SYSTEM = (
-    "Ты — эксперт по промпт-инжинирингу. Даёшь ТОЛЬКО одну короткую "
-    "конкретную рекомендацию (1 предложение), которая исправит слабую "
-    "метрику. Без преамбул и нумерации."
-)
-
-IMPROVE_USER = """Промпт:
----
-{prompt}
----
-
-Ответ LLM (первые 500 символов):
----
-{response_snippet}
----
-
-Слабое место: {weakest_label} (= {weakest_value})
-Метрики: coverage={coverage}, determinism={determinism}, judge={judge}, info_density={density}.
-
-Дай ОДНУ конкретную рекомендацию (1 предложение) на русском языке,
-что добавить/убрать/изменить в промпте, чтобы исправить слабую метрику.
-Рекомендация должна относиться к теме промпта, а не быть общей:"""
-
-
 def get_improvement_recommendation(prompt_text: str, metrics: dict,
-                                   response_snippet: str = "") -> str:
-    """Запрашивает одну конкретную рекомендацию, привязанную к слабой метрике."""
-    if not PROXY_API_KEY:
-        return "Добавьте PROXY_API_KEY в .env, чтобы получить рекомендацию."
-
+                                    response_snippet: str = "") -> str:
+    """
+    Локальная рекомендация по улучшению промпта на основе слабых метрик.
+    Без API-вызовов.
+    """
     key, val, label = weakest_metric(metrics)
-    det = f"{metrics['determinism']:.2f}" if metrics.get("determinism") is not None else "N/A"
-    judge = metrics.get("llm_judge_score", "N/A")
-
-    user_content = IMPROVE_USER.format(
-        prompt=prompt_text[:2000],
-        response_snippet=response_snippet[:500],
-        weakest_label=label,
-        weakest_value=val,
-        coverage=metrics.get("coverage"),
-        determinism=det,
-        judge=judge,
-        density=metrics.get("info_density"),
-    )
-
-    headers = {
-        "Authorization": f"Bearer {PROXY_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": IMPROVE_SYSTEM},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 150,
-    }
-
-    try:
-        resp = requests.post(PROXY_API_URL, headers=headers, json=payload, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"].strip()
-    except Exception as e:
-        return f"Не удалось получить рекомендацию: {e}"
+    if key is None:
+        return "Метрики в порядке — промпт оптимален."
+    
+    options = RECOMMENDATIONS.get(key, ["Попробуйте уточнить промпт."])
+    idx = int(hashlib.md5(prompt_text.encode()).hexdigest(), 16) % len(options)
+    return options[idx]
 
 
-# ─── Переписывание промпта (для цикла улучшения) ─────────────────
+# ─── Переписывание промпта (для цикла улучшения, локально) ───────
 
-REWRITE_SYSTEM = (
-    "Ты — эксперт по промпт-инжинирингу. Твоя задача — сгенерировать "
-    "ТОЛЬКО короткое дополнение (1–2 предложения) к промпту, которое исправит "
-    "указанное слабое место. НЕ переписывай промпт целиком и НЕ меняй его тему. "
-    "Верни только текст дополнения, без объяснений и без кавычек."
-)
-
-REWRITE_USER = """Исходный промпт (тема — НЕ меняй):
----
-{prompt}
----
-
-Слабое место: {label} (значение {value})
-Рекомендация: {recommendation}
-
-Сгенерируй 1–2 предложения, которые нужно ДОБАВИТЬ к этому промпту,
-чтобы исправить слабое место (соответствуя рекомендации и теме промпта).
-Верни только текст дополнения:"""
+IMPROVEMENT_TEMPLATES = {
+    "coverage": [
+        " Отвечайте, охватывая все ключевые аспекты темы, без упущений.",
+        " Включите в ответ практические рекомендации, конкретные примеры и чёткие шаги.",
+        " Ответ должен содержать введение, основную часть и заключение по теме.",
+    ],
+    "info_density": [
+        " Отвечайте кратко и по существу, без вступлений и общих фраз.",
+        " Используйте структурированный формат: списки, нумерованные пункты, конкретные данные.",
+        " Избегайте воды и повторов — только факты и практические советы.",
+    ],
+}
 
 
 def generate_improvement(prompt_text: str, recommendation: str, metrics: dict) -> str:
     """
-    Генерирует короткое дополнение (1–2 предложения) к промпту,
-    исправляющее слабое место. Возвращает текст дополнения
-    (пустую строку при ошибке).
+    Генерирует короткое дополнение к промпту локально (без API).
     """
-    if not PROXY_API_KEY:
-        return ""
-
     key, val, label = weakest_metric(metrics)
-    user_content = REWRITE_USER.format(
-        prompt=prompt_text[:2000],
-        label=label,
-        value=val,
-        recommendation=recommendation,
-    )
-
-    headers = {
-        "Authorization": f"Bearer {PROXY_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": REWRITE_SYSTEM},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.0,
-        "max_tokens": 300,
-    }
-
-    try:
-        resp = requests.post(PROXY_API_URL, headers=headers, json=payload, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"].strip().strip('"')
-    except Exception:
-        return ""
+    templates = IMPROVEMENT_TEMPLATES.get(key, ["Уточните требования к ответу."])
+    import hashlib
+    idx = int(hashlib.md5(prompt_text.encode()).hexdigest(), 16) % len(templates)
+    return templates[idx]
 
 
 # ─── Прогон промпта ──────────────────────────────────────────────
