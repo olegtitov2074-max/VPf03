@@ -169,11 +169,29 @@ python src/evaluate_interactive.py --file my_prompt.txt --temps 0.0 0.5 1.0 --re
 
 ## Установка
 
+> ⚠️ **Важно:** не клонируйте репозиторий `VPf03.git` в уже существующую папку с именем `VPf03` —
+> это создаст вложенную папку `VPf03/VPf03`, где отсутствуют файлы проекта.
+
 ### 1. Клонирование и виртуальное окружение
 
+Выберите **один** из вариантов:
+
+**Вариант А — в пустую директорию:**
+
 ```powershell
+mkdir C:\Projects
+cd C:\Projects
 git clone https://github.com/olegtitov2074-max/VPf03.git
 cd VPf03
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+**Вариант Б — в уже существующую папку проекта:**
+
+```powershell
+# Если вы уже находитесь в папке VPf03, клонировать не нужно —
+# проект уже развёрнут. Перейдите сразу к шагу 2.
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 ```
